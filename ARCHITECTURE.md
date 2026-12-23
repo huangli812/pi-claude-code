@@ -92,7 +92,9 @@ tool execution. In particular, it:
   request and drops older ones, so warm and fresh turns share a prefix. It also
   adjusts cache breakpoints so tool rounds do not continually invalidate the
   prompt-cache prefix, and keeps the final breakpoint off trailing system
-  messages;
+  messages. When Pi edits earlier history (context edits), the second breakpoint
+  goes to the longest prefix an earlier request of this process left in the
+  cache, so only what follows it is written again;
 - injects supported mid-conversation tool additions and removals at their
   original assistant boundaries and adds the corresponding Anthropic beta
   header; and

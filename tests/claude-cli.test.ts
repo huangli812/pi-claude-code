@@ -10,6 +10,7 @@ import {
   closeClaudeProcesses,
   discoverClaudeModels,
   getClaudeStatus,
+  CachedPrefixes,
   rewriteInitialRequest,
   runClaudeRequest,
 } from "../src/claude-cli.ts";
@@ -582,6 +583,38 @@ test("keeps four breakpoints when a system update follows Claude Code's marked u
 function contentHas(message: { content: unknown }, text: string): boolean {
   return Array.isArray(message.content) && message.content.some((block) => (block as Block).text === text);
 }
+
+test("after an edit, marks the longest prefix that is still cached", () => {
+  const system = [{ role: "system", content: [text("environment")] }];
+  const history = (turns: number, ...edited: number[]): WireMessage[] => [
+    { role: "user", content: [text("start")] },
+    ...Array.from({ length: turns }, (_, n) => [
+      { role: "assistant", content: [{ type: "tool_use", id: `t${n}`, name: "bash", input: {} }] },
+      {
+        role: "user",
+        content: [{ type: "tool_result", tool_use_id: `t${n}`, content: edited.includes(n) ? "removed" : `result ${n}` }],
+      },
+    ]).flat(),
+  ];
+  const cache = new CachedPrefixes();
+  const send = (messages: WireMessage[], scope = "a"): number[] => {
+    const body = Buffer.from(JSON.stringify({ messages }));
+    const sent = (JSON.parse(
+      rewriteInitialRequest(body, framesFor(messages), system, undefined, (list) => cache.longest(list, scope)).toString("utf8"),
+    ) as { messages: WireMessage[] }).messages;
+    cache.add(sent, scope);
+    return sent.flatMap((message, index) => (JSON.stringify(message).includes("cache_control") ? [index] : []));
+  };
+
+  // Index 1 is the environment message; the result of turn n is at 2n + 3.
+  for (let turns = 2; turns <= 30; turns++) assert.deepEqual(send(history(turns)), [2 * turns - 1, 2 * turns + 1]);
+  assert.deepEqual(send(history(31, 10)), [21, 63]);
+  assert.deepEqual(send(history(32, 10)), [63, 65]);
+  // The part written again after the first edit has an entry only at its end.
+  assert.deepEqual(send(history(33, 10, 28)), [21, 67]);
+  // Another model, prompt or tool set shares nothing; keep the previous query.
+  assert.deepEqual(send(history(34, 10, 28), "b"), [67, 69]);
+});
 
 const userFrame = (text: string) => ({
   type: "user" as const,

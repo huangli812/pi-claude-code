@@ -715,7 +715,52 @@ function setCacheBreakpoint(message: NativeRequestMessage): void {
   (last as Record<string, unknown>).cache_control = { type: "ephemeral", ttl: "1h" };
 }
 
-function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
+/**
+ * For each message, a hash of the request up to and including it, without cache
+ * markers. `scope` stands for what precedes the messages (model, prompt, tools).
+ */
+function prefixHashes(messages: NativeRequestMessage[], scope: string): string[] {
+  let prefix = scope;
+  return messages.map(({ role, content }) => {
+    const blocks = typeof content === "string" ? [{ type: "text", text: content }] : content;
+    const unmarked = Array.isArray(blocks)
+      ? blocks.map((block) => (isBlock(block) ? { ...block, cache_control: undefined } : block))
+      : blocks;
+    prefix = digest([prefix, role, unmarked]);
+    return prefix;
+  });
+}
+
+/** Prefixes that answered requests left in the prompt cache. */
+export class CachedPrefixes {
+  private readonly known = new Set<string>();
+
+  /** Index of the last message that ends a cached prefix, or -1. */
+  longest(messages: NativeRequestMessage[], scope: string): number {
+    return prefixHashes(messages, scope).findLastIndex((hash) => this.known.has(hash));
+  }
+
+  /** Record an answered request: it has a cache entry at each of its markers. */
+  add(messages: NativeRequestMessage[], scope: string): void {
+    prefixHashes(messages, scope).forEach((hash, index) => {
+      const { content } = messages[index]!;
+      if (!Array.isArray(content) || !isBlock(content.at(-1)) || !content.at(-1).cache_control) return;
+      this.known.delete(hash);
+      this.known.add(hash);
+    });
+    for (const hash of this.known) {
+      if (this.known.size <= 4096) break;
+      this.known.delete(hash);
+    }
+  }
+}
+
+const cachedPrefixes = new CachedPrefixes();
+
+function setReplayCacheBreakpoints(
+  messages: NativeRequestMessage[],
+  longestCached?: (messages: NativeRequestMessage[]) => number,
+): void {
   // This function owns the conversation breakpoints. Claude Code marks its newest
   // user message; when a system message follows it (Pi's mid-session prompt update,
   // a tool change), keeping that marker next to the final and previous-query ones
@@ -741,7 +786,12 @@ function setReplayCacheBreakpoints(messages: NativeRequestMessage[]): void {
     for (const message of messages) {
       if (message.role === "system") message.content = withoutCacheControl(message.content);
     }
-    setCacheBreakpoint(messages[userIndexes.at(-2)!]!);
+    //
+    // When Pi edited its history, no entry matches at the previous query. Go back
+    // to the longest prefix that is still cached: lookback covers only about 20
+    // blocks, so without a breakpoint there the whole conversation is written again.
+    const cached = longestCached?.(messages.slice(0, userIndexes.at(-1)!)) ?? -1;
+    setCacheBreakpoint(messages[cached >= 0 ? cached : userIndexes.at(-2)!]!);
   }
 
   // The final breakpoint goes on the newest non-system message. A date reminder
@@ -999,6 +1049,7 @@ export function rewriteInitialRequest(
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  longestCached?: (messages: NativeRequestMessage[]) => number,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -1030,7 +1081,7 @@ export function rewriteInitialRequest(
     payload.messages = messages;
     normalizeLeadingSystemCache(payload.system);
   }
-  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!);
+  if (initialSystemMessages?.length || nativeSystemInjections) setReplayCacheBreakpoints(messages!, longestCached);
 
   return Buffer.from(JSON.stringify(payload));
 }
@@ -1271,9 +1322,17 @@ class ClaudeProcess {
       if (event.type === "message_stop") sawMessageStop = true;
       input.onEvent?.(event);
     };
+    let sent: Buffer | undefined;
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) =>
+        (sent = rewriteInitialRequest(
+          body,
+          input.frames,
+          input.initialSystemMessages,
+          input.nativeSystemInjections,
+          (messages) => cachedPrefixes.longest(messages, this.fingerprint),
+        )),
       input.betas,
     );
 
@@ -1360,6 +1419,7 @@ class ClaudeProcess {
         }
         message = this.relay.capture.message;
         sawMessageStop = true;
+        cachedPrefixes.add(requestMessages(sent) ?? [], this.fingerprint);
       } else {
         message = assistants.at(-1);
       }
