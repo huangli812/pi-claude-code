@@ -422,6 +422,30 @@ test("accepts a request from which Claude Code dropped blank user text", () => {
   assert.deepEqual(rewrite(wire, frames), wire);
 });
 
+test("a replay without a snapshot sends the date where the next request has it", () => {
+  const environment = { role: "system", content: [text("environment")] };
+  const date = { role: "system", content: [text("Today's date is 2026-12-25.")] };
+  const history = [
+    { role: "user", content: [text("first")] },
+    environment,
+    { role: "assistant", content: [text("answer")] },
+    { role: "user", content: [text("second")] },
+  ];
+  const send = (messages: typeof history, system?: unknown[]) =>
+    (
+      JSON.parse(
+        rewriteInitialRequest(Buffer.from(JSON.stringify({ messages })), framesFor(messages), system).toString("utf8"),
+      ) as { messages: typeof history }
+    ).messages.map(({ role, content }) => [role, content.map((block) => block.text)]);
+  const first = send([...history, date]);
+  const next = send(
+    [...history, { role: "assistant", content: [text("reply")] }, { role: "user", content: [text("third")] }, date],
+    [environment, date],
+  );
+  assert.deepEqual(first.map(([role]) => role), ["user", "system", "system", "assistant", "user"]);
+  assert.deepEqual(next.slice(0, first.length), first);
+});
+
 test("injects native system history at assistant boundaries", () => {
   const body = {
     system: [

@@ -1006,6 +1006,17 @@ function dateReminderText(block: unknown): string | undefined {
   return DATE_REMINDER.test(text) ? text : undefined;
 }
 
+/** Whether only date reminders follow the newest message of a replayed history. */
+function endsWithDateReminder(messages: NativeRequestMessage[]): boolean {
+  const tail = messages.slice(messages.findLastIndex((message) => message.role !== "system") + 1);
+
+  return (
+    messages.some((message) => message.role === "assistant") &&
+    tail.length > 0 &&
+    tail.every(({ content }) => DATE_REMINDER.test(contentText(content).trim()))
+  );
+}
+
 /**
  * Move Claude Code's newest date reminder to the end of the request. After the
  * date changes, the reminder no longer repeats the leading block, and a warm
@@ -1065,6 +1076,13 @@ export function rewriteInitialRequest(
     throw new Error("Claude Code request is missing its initial user message");
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
+
+  // A history replayed without a snapshot, for example after a model switch, has the date reminder at its end. The
+  // next request restores it from the snapshot beside the environment, so send that layout now: otherwise the
+  // prefix changes there and the whole conversation is cached twice.
+  if (!initialSystemMessages?.length && messages && endsWithDateReminder(messages)) {
+    initialSystemMessages = deriveInitialSystemMessages(body);
+  }
 
   if (initialSystemMessages?.length && messages) {
     let systemEnd = 1;
